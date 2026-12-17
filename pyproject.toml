@@ -4,7 +4,7 @@ version = "0.2.24"
 description = "FastMCP server for downloading and converting videos via yt-dlp"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{name = "CaseyRo"}]
 keywords = ["mcp", "fastmcp", "yt-dlp", "youtube", "video", "download"]
 classifiers = [
@@ -13,7 +13,7 @@ classifiers = [
   "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
-  "fastmcp>=4.0.10,<5.0.0",
+  "fastmcp>=4.2.10,<5.0.0",
   # curl-cffi: browser impersonation, which Vimeo and other extractors require.
   "yt-dlp[default,curl-cffi]>=2026.6.9",
   # Solver scripts for YouTube's JS "n challenge"; run by the Deno binary in the image.
@@ -21,7 +21,6 @@ dependencies = [
   "pydantic>=2.6",
   "pydantic-settings>=2.2",
   # Security floors (transitive deps of fastmcp; pinned to address CVEs)
-  "authlib>=1.7.0",            # GHSA: CSRF in token cache handling
   "python-multipart>=0.0.27",  # GHSA: DoS via unbounded multipart headers
 ]
 
