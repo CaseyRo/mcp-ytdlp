@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -499,7 +499,7 @@ def _save_job(job_id: str, created_at: str, status: str, **extra: Any) -> None:
         "job_id": job_id,
         "status": status,
         "created_at": created_at,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(UTC).isoformat(),
         **extra,
     }
     path = _job_path(job_id)
@@ -595,7 +595,7 @@ async def download_video(
         raise a tool error.
     """
     job_id = uuid.uuid4().hex
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_at = datetime.now(UTC).isoformat()
     _save_job(job_id, created_at, "running")
     _jobs[job_id] = _executor.submit(
         _run_job, job_id, created_at, url, cookies_file, output_directory, convert_to
@@ -1145,7 +1145,7 @@ from starlette.requests import Request as _SReq  # noqa: E402
 from starlette.responses import FileResponse as _FResp  # noqa: E402
 from starlette.responses import JSONResponse as _SResp  # noqa: E402
 
-_start_time = datetime.now(timezone.utc)
+_start_time = datetime.now(UTC)
 
 
 def _resolve_version() -> str:
@@ -1180,7 +1180,7 @@ async def _health(request: _SReq) -> _SResp:
         "service": "mcp-ytdlp",
         "version": _version,
         "upstream_reachable": True,
-        "uptime_seconds": int((datetime.now(timezone.utc) - _start_time).total_seconds()),
+        "uptime_seconds": int((datetime.now(UTC) - _start_time).total_seconds()),
     })
 
 
