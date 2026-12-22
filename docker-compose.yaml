@@ -4,8 +4,14 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: mcp-ytdlp
+    init: true
     ports:
-      - "${HOST_PORT:-8718}:8000"
+      # Bind to the host's tailnet IP, never 0.0.0.0: Docker publishes 0.0.0.0 past ufw,
+      # so only the Hetzner firewall would stand in front of it. BIND_IP comes from the
+      # Komodo stack environment (nebula-1: its tailnet IP). Unset = compose refuses to
+      # render, so the running container is left alone. Do NOT use 127.0.0.1: cloudflared
+      # (host network) reaches this port via the tailnet IP. See fleet-stacks SECURITY.md.
+      - "${BIND_IP:?set BIND_IP (tailnet IP) in the stack environment}:${HOST_PORT:-8718}:8000"
     environment:
       OUTPUT_DIRECTORY: ${OUTPUT_DIRECTORY:-/data}
       CLEANUP_RETENTION_DAYS: ${CLEANUP_RETENTION_DAYS:-7}
@@ -18,6 +24,12 @@ services:
       PORT: "8000"
     volumes:
       - ${OUTPUT_HOST_DIR:-ytdlp_output}:/data
+      # YouTube login cookies, outside the backed-up /data. The server reads
+      # /run/secrets/yt-cookies.txt (YTDLP_COOKIES_FILE default) when present.
+      # The directory is mounted, not the file: short-syntax binds create a
+      # missing source, so an absent /opt/secrets/ytdlp yields an empty dir
+      # (no cookies) instead of a failed stack or a directory named like the file.
+      - /opt/secrets/ytdlp:/run/secrets:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.settimeout(3); s.connect(('localhost',8000)); s.close()"]

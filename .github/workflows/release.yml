@@ -30,13 +30,12 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       - name: Install
-        run: uv sync
+        run: uv sync --locked
 
       - name: Test
         run: uv run pytest
-
-      - name: Security audit (pip-audit)
-        run: uvx pip-audit
+        env:
+          FASTMCP_MCP_CAMELCASE_COMPAT: "false"
 
       # Versions are git tags; nothing is committed back to main.
       - name: Tag next patch

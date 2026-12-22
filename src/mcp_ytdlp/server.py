@@ -4,18 +4,24 @@ Media Processing Sidecar Service
 FastMCP server for video download, conversion, and cleanup
 """
 
+import asyncio
 import hmac
+import json
+import os
+import re
+import shutil
 import subprocess
-import uuid
+import tempfile
 import threading
 import time
-import json
-import re
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
-from datetime import datetime, timedelta
-from typing import Annotated, Literal, Optional, Any, Dict, Tuple
+from typing import Annotated, Any, Literal
 
-from fastmcp import Context, FastMCP
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -48,6 +54,22 @@ def _validate_url(url: str) -> None:
         raise ValueError("Disallowed URL host")
 
 
+_VIMEO_PAGE = re.compile(r"^https?://(?:www\.)?vimeo\.com/(\d+)(?:/([0-9a-f]+))?/?(?:[?#].*)?$")
+
+
+def _vimeo_player_url(url: str) -> str:
+    """vimeo.com/<id>[/<hash>] -> player.vimeo.com/video/<id>[?h=<hash>].
+
+    yt-dlp's vimeo.com page extractor now needs a logged-in session; the player
+    endpoint serves the same public or unlisted video without one.
+    """
+    m = _VIMEO_PAGE.match(url)
+    if not m:
+        return url
+    vid, h = m.groups()
+    return f"https://player.vimeo.com/video/{vid}" + (f"?h={h}" if h else "")
+
+
 def _validate_cookies_path(cookies_file: str) -> Path:
     """Confine cookies_file to OUTPUT_DIR and reject path traversal.
 
@@ -64,6 +86,25 @@ def _validate_cookies_path(cookies_file: str) -> Path:
     return resolved
 
 
+def _env_cookies_copy() -> str | None:
+    """Private temp copy of YTDLP_COOKIES_FILE, or None when that file is absent or unreadable.
+
+    A copy, because yt-dlp writes the cookie jar back on exit: that fails on the
+    read-only mount and would otherwise rewrite the secret. Contents are never logged.
+    """
+    src = settings.ytdlp_cookies_file
+    if not src or not os.path.isfile(src) or not os.access(src, os.R_OK):
+        return None
+    fd, tmp = tempfile.mkstemp(prefix="yt-cookies-", suffix=".txt")  # mode 0600
+    try:
+        with os.fdopen(fd, "wb") as dst, open(src, "rb") as f:
+            shutil.copyfileobj(f, dst)
+    except OSError:
+        os.unlink(tmp)
+        raise
+    return tmp
+
+
 _api_key = settings.mcp_api_key.get_secret_value()
 _auth = BearerTokenVerifier(api_key=_api_key) if _api_key else None
 
@@ -74,14 +115,16 @@ and reclaim disk space on a retention schedule.
 File lifecycle:
   1. download_video(url) fetches a video into the server's output directory and
      returns its `filename` plus curated metadata. Pass an optional `convert_to`
-     to download and transcode in a single call.
+     to download and transcode in a single call. If it takes longer than 20 s it
+     returns {job_id, status: "pending"}; call get_download_result(job_id) until
+     it finishes.
   2. Fetch the bytes over HTTP at GET /files/{filename} using the same bearer
      token (URL-encode the filename — yt-dlp emits unicode chars in some ids).
   3. convert_video(filename, target_format) re-encodes a file already in the
      output directory to mp4/webm/avi/mov/mkv.
-  4. Files auto-expire after the retention window (default 7 days); a background
-     thread sweeps hourly. cleanup_files is a manual override — only call it when
-     the user explicitly asks to free space.
+  4. Files and job records auto-expire after the retention window (default 7
+     days); a background thread sweeps at startup and hourly. cleanup_files is a
+     manual override — only call it when the user explicitly asks to free space.
 
 Choosing a tool:
   - "download / grab / save this video"  -> download_video
@@ -91,17 +134,15 @@ Choosing a tool:
 
 Reference data (no tool call needed) is exposed as resources:
   ytdlp://formats, ytdlp://retention, ytdlp://version, ytdlp://config.
-For authenticated (private/age-restricted) videos, supply a Netscape-format
-cookies file placed in the output directory; see the `authenticated_download`
-prompt.
+For authenticated (private/age-restricted) videos the server applies its own
+cookies file automatically when one is configured; otherwise supply a
+Netscape-format cookies file placed in the output directory (see the
+`authenticated_download` prompt).
 """
 
 # Initialize FastMCP server
 mcp = FastMCP("Media Processing Sidecar", auth=_auth, instructions=SERVER_INSTRUCTIONS)
 mcp.add_middleware(UsageMiddleware("ytdlp"))
-
-# Progress tracking storage (in-memory, keyed by task ID)
-progress_store = {}
 
 # Cache for yt-dlp version info (check once per hour)
 _version_cache = {"version": None, "latest_version": None, "update_available": None, "last_check": None}
@@ -136,20 +177,20 @@ class _DictCompatModel(BaseModel):
 class VideoMetadata(_DictCompatModel):
     """Curated subset of yt-dlp metadata (the ~15 fields clients actually use)."""
 
-    id: Optional[str] = None
-    title: Optional[str] = None
-    description: Optional[str] = None
-    duration: Optional[float] = None
-    thumbnail: Optional[str] = None
+    id: str | None = None
+    title: str | None = None
+    description: str | None = None
+    duration: float | None = None
+    thumbnail: str | None = None
     thumbnails: list[Any] = Field(default_factory=list)
-    uploader: Optional[str] = None
-    uploader_id: Optional[str] = None
-    channel: Optional[str] = None
-    channel_id: Optional[str] = None
-    upload_date: Optional[str] = None
-    view_count: Optional[int] = None
-    like_count: Optional[int] = None
-    webpage_url: Optional[str] = None
+    uploader: str | None = None
+    uploader_id: str | None = None
+    channel: str | None = None
+    channel_id: str | None = None
+    upload_date: str | None = None
+    view_count: int | None = None
+    like_count: int | None = None
+    webpage_url: str | None = None
 
 
 class DownloadResult(_DictCompatModel):
@@ -158,10 +199,10 @@ class DownloadResult(_DictCompatModel):
     status: Literal["success"] = "success"
     filename: str = Field(description="Plain filename in the output directory; fetch at /files/{filename}")
     path: str = Field(description="Absolute path of the written file on the server")
-    metadata: Optional[VideoMetadata] = Field(
+    metadata: VideoMetadata | None = Field(
         default=None, description="Curated video metadata, when extraction succeeded"
     )
-    converted_to: Optional[str] = Field(
+    converted_to: str | None = Field(
         default=None, description="Target format if the file was transcoded in the same call"
     )
 
@@ -172,7 +213,7 @@ class ConvertResult(_DictCompatModel):
     status: Literal["success"] = "success"
     filename: str = Field(description="Filename of the transcoded output in the output directory")
     path: str = Field(description="Absolute path of the transcoded file on the server")
-    target_format: Optional[str] = Field(default=None, description="Container the file was converted to")
+    target_format: str | None = Field(default=None, description="Container the file was converted to")
 
 
 class CleanupResult(_DictCompatModel):
@@ -184,15 +225,15 @@ class CleanupResult(_DictCompatModel):
 
 
 class ErrorResult(_DictCompatModel):
-    """Backward-compatible error envelope ({'status': 'error', ...}).
+    """Internal failure value of the download/convert helpers.
 
-    Kept as the failure shape (rather than raising ToolError) so existing
-    clients and tests that branch on ``res['status'] == 'error'`` keep working.
+    Tools never return it: ``_raise_on_error`` turns it into a ``ToolError`` at
+    the tool boundary, so failures reach clients (and usage telemetry) as errors.
     """
 
     status: Literal["error"] = "error"
     error: str
-    url: Optional[str] = None
+    url: str | None = None
 
 
 def get_ytdlp_version() -> str:
@@ -210,11 +251,11 @@ def get_ytdlp_version() -> str:
         return "unknown"
 
 
-def get_latest_ytdlp_version() -> Optional[str]:
+def get_latest_ytdlp_version() -> str | None:
     """Get the latest available yt-dlp version from PyPI."""
     try:
-        import urllib.request
         import urllib.error
+        import urllib.request
         
         # Query PyPI JSON API
         url = "https://pypi.org/pypi/yt-dlp/json"
@@ -226,7 +267,7 @@ def get_latest_ytdlp_version() -> Optional[str]:
         return None
 
 
-def compare_versions(current: str, latest: Optional[str]) -> bool:
+def compare_versions(current: str, latest: str | None) -> bool:
     """Compare version strings to determine if update is available."""
     if not latest or current == "unknown":
         return False
@@ -259,7 +300,7 @@ def compare_versions(current: str, latest: Optional[str]) -> bool:
         return latest > current if latest and current else False
 
 
-def get_ytdlp_version_info(force_check: bool = False) -> Dict[str, Any]:
+def get_ytdlp_version_info(force_check: bool = False) -> dict[str, Any]:
     """Get yt-dlp version information, with caching."""
     global _version_cache
     
@@ -296,54 +337,6 @@ def get_ytdlp_version_info(force_check: bool = False) -> Dict[str, Any]:
         "latest_available_version": latest_version,
         "update_available": update_available
     }
-
-
-def _emit(ctx: Optional["Context"], message: str) -> None:
-    """Best-effort ctx.info() that is safe to call from sync tool bodies.
-
-    fastmcp's ``ctx.info`` is a coroutine. The tools here stay synchronous so
-    that direct (non-MCP) callers and the test suite can invoke them without an
-    event loop. When a loop *is* running (the normal MCP server path) we schedule
-    the log; otherwise we no-op. Logging must never break a download.
-    """
-    if ctx is None:
-        return
-    try:
-        import asyncio
-
-        coro = ctx.info(message)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None:
-            loop.create_task(coro)
-        else:  # no loop: close the coroutine to avoid "never awaited" warnings
-            coro.close()
-    except Exception:
-        pass
-
-
-def _emit_progress(
-    ctx: Optional["Context"], progress: float, total: float, message: str = ""
-) -> None:
-    """Best-effort ctx.report_progress() mirroring :func:`_emit`'s loop handling."""
-    if ctx is None:
-        return
-    try:
-        import asyncio
-
-        coro = ctx.report_progress(progress=progress, total=total, message=message)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None:
-            loop.create_task(coro)
-        else:
-            coro.close()
-    except Exception:
-        pass
 
 
 def parse_ytdlp_error(stderr: str, url: str) -> str:
@@ -416,46 +409,54 @@ def get_video_filename(url: str, ext: str = "mp4") -> str:
         return f"{file_id}.%(ext)s"
 
 
-def cleanup_old_files(retention_days: Optional[int] = None):
-    """Clean up files older than retention period."""
+# Everything yt-dlp writes: video, audio (convert_to), images (generic extractor, thumbnails), subtitles,
+# info files, and the partial files an interrupted download leaves behind. Cookies (.txt) are never on it.
+DOWNLOAD_EXTENSIONS = {
+    ".mp4", ".webm", ".avi", ".mov", ".mkv", ".flv", ".m4v",
+    ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".flac",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif",
+    ".vtt", ".srt", ".json",
+    ".part", ".ytdl",
+}
+
+
+def cleanup_old_files(retention_days: int | None = None) -> int:
+    """Delete downloads and job records older than the retention window.
+
+    Walks OUTPUT_DIR only (symlinks are not followed) and touches nothing but
+    download extensions and files under .jobs/, so cookies files placed in the
+    output directory survive. Returns the number of downloads deleted.
+    """
     if retention_days is None:
         retention_days = CLEANUP_RETENTION_DAYS
-
-    cutoff_date = datetime.now() - timedelta(days=retention_days)
+    cutoff = time.time() - retention_days * 86400
+    root = Path(OUTPUT_DIR)
+    jobs_dir = root / ".jobs"
     deleted_count = 0
-
-    output_path = Path(OUTPUT_DIR)
-    if not output_path.exists():
-        return deleted_count
-
-    # Video file extensions
-    video_extensions = {'.mp4', '.webm', '.avi', '.mov', '.mkv', '.flv', '.m4v'}
-
-    for file_path in output_path.iterdir():
-        if file_path.is_file():
-            # Check if it's a video file
-            if file_path.suffix.lower() in video_extensions:
-                # Check file creation time
-                try:
-                    file_time = datetime.fromtimestamp(file_path.stat().st_ctime)
-                    if file_time < cutoff_date:
-                        file_path.unlink()
-                        deleted_count += 1
-                except (OSError, ValueError):
-                    # Skip files we can't process
-                    continue
-
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            path = Path(dirpath) / name
+            # job records are .json too; they are deleted below but not counted as downloads
+            is_download = path.suffix.lower() in DOWNLOAD_EXTENSIONS and path.parent != jobs_dir
+            if not (is_download or path.parent == jobs_dir) or path.is_symlink():
+                continue
+            try:
+                if path.stat().st_ctime < cutoff:
+                    path.unlink()
+                    deleted_count += is_download
+            except OSError:
+                continue  # skip files we can't process
     return deleted_count
 
 
 def run_cleanup_periodically():
-    """Background thread to run cleanup periodically."""
+    """Background thread: sweep at startup, then hourly. Never lets an error escape."""
     while True:
-        time.sleep(3600)  # Run every hour
         try:
             cleanup_old_files()
         except Exception as e:
             print(f"Error in periodic cleanup: {e}")
+        time.sleep(3600)
 
 
 # Start background cleanup thread
@@ -463,64 +464,217 @@ cleanup_thread = threading.Thread(target=run_cleanup_periodically, daemon=True)
 cleanup_thread.start()
 
 
+# Long-job pattern (fleet standard, see mcp-bildsprache): the Cloudflare portal
+# severs a request after ~60 s, so a download runs on a worker thread and the
+# tool waits at most INLINE_WAIT_SECONDS before handing back a job handle.
+INLINE_WAIT_SECONDS = 20
+# Futures of jobs started by this process; every job is also persisted to
+# OUTPUT_DIR/.jobs/<job_id>.json so get_download_result survives a restart.
+# ponytail: in-memory and unbounded; downloads are rare.
+# Evict finished jobs if this ever holds more than a few hundred entries.
+_jobs: dict[str, Future] = {}
+_JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
+INTERRUPTED_MESSAGE = "Download was interrupted by a restart, start the download again"
+_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="download")
+
+
+class DownloadJob(_DictCompatModel):
+    """Handle for a download still running after the inline wait."""
+
+    job_id: str
+    status: Literal["pending"] = "pending"
+    poll_with: dict[str, Any] = Field(
+        default_factory=lambda: {"tool": "get_download_result", "wait_seconds": INLINE_WAIT_SECONDS},
+        description="Call this tool with the job_id to long-poll for the result",
+    )
+
+
+def _job_path(job_id: str) -> Path:
+    return Path(OUTPUT_DIR) / ".jobs" / f"{job_id}.json"
+
+
+def _save_job(job_id: str, created_at: str, status: str, **extra: Any) -> None:
+    """Write the job record atomically. A failed write costs only restart survival."""
+    record = {
+        "job_id": job_id,
+        "status": status,
+        "created_at": created_at,
+        "updated_at": datetime.now(UTC).isoformat(),
+        **extra,
+    }
+    path = _job_path(job_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(record))
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"[jobs] could not persist job {job_id}: {e}")
+
+
+def _load_job(job_id: str) -> dict[str, Any] | None:
+    if not _JOB_ID_RE.fullmatch(job_id):  # job_id becomes a filename
+        return None
+    try:
+        return json.loads(_job_path(job_id).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _run_job(job_id: str, created_at: str, *args: Any) -> "DownloadResult | ErrorResult":
+    """Worker-thread entry: run the download and persist how it ended."""
+    try:
+        result = _run_download(*args)
+    except Exception as e:
+        _save_job(job_id, created_at, "error", error=str(e))
+        raise
+    if isinstance(result, ErrorResult):
+        _save_job(job_id, created_at, "error", error=result.error)
+    else:
+        _save_job(job_id, created_at, "success", result=result.model_dump(mode="json"))
+    return result
+
+
+def _raise_on_error(result):
+    if isinstance(result, ErrorResult):
+        raise ToolError(result.error)
+    return result
+
+
+async def _wait_for_job(job_id: str, wait_seconds: float) -> "DownloadResult | DownloadJob":
+    fut = _jobs[job_id]
+    # asyncio.wait never cancels what it waits on, so the download outlives this request.
+    await asyncio.wait({asyncio.wrap_future(fut)}, timeout=max(0, min(wait_seconds, INLINE_WAIT_SECONDS)))
+    if not fut.done():
+        return DownloadJob(job_id=job_id)
+    exc = fut.exception()
+    if exc:
+        raise ToolError(str(exc))
+    return _raise_on_error(fut.result())
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Download video (yt-dlp)",
-        readOnlyHint=False,      # writes a file into the output directory
-        destructiveHint=False,   # only creates new files, never deletes
-        idempotentHint=True,     # re-downloading the same URL converges on the same file
-        openWorldHint=True,      # reaches external sites over the network
+        read_only_hint=False,  # writes a file into the output directory
+        destructive_hint=False,  # only creates new files, never deletes
+        idempotent_hint=True,  # re-downloading the same URL converges on the same file
+        open_world_hint=True,  # reaches external sites over the network
     )
 )
-def download_video(
+async def download_video(
     url: Annotated[str, "Video URL to download (YouTube, Vimeo, etc.)"],
-    cookies_file: Optional[str] = None,
-    output_directory: Optional[str] = None,
+    cookies_file: str | None = None,
+    output_directory: Annotated[
+        str | None, "Subdirectory of the server output directory (paths outside it are rejected)"
+    ] = None,
     convert_to: Annotated[
-        Optional[Literal["mp4", "webm", "avi", "mov", "mkv"]],
+        Literal["mp4", "webm", "avi", "mov", "mkv"] | None,
         "Optionally transcode the download to this container in the same call (e.g. 'download as webm')",
     ] = None,
-    ctx: Context | None = None,
-) -> DownloadResult | ErrorResult:
+) -> DownloadResult | DownloadJob:
     """[media] Download a video from a URL using yt-dlp.
+
+    Waits up to 20 s. If the download is still running it returns
+    {job_id, status: "pending", poll_with}; call get_download_result(job_id)
+    until the status is "success". Failures raise a tool error.
 
     Args:
         url: Video URL to download
-        cookies_file: Optional path to cookies file for authentication
-        output_directory: Optional output directory path. Defaults to OUTPUT_DIRECTORY env var or /data.
+        cookies_file: Optional plain filename of a cookies file in the output directory.
+            Ignored when the server has its own cookies file configured (it is then used
+            for every download automatically).
+        output_directory: Optional subdirectory of the output directory.
         convert_to: Optional target container (mp4/webm/avi/mov/mkv). When set, the
             downloaded file is transcoded with FFmpeg before returning, so a single
             "download this as webm" intent resolves in one call.
 
     Returns:
         DownloadResult on success (status/filename/path/metadata, plus converted_to
-        when convert_to was set); ErrorResult ({'status': 'error', ...}) on failure.
+        when convert_to was set); DownloadJob while still running. Failures
+        raise a tool error.
     """
+    job_id = uuid.uuid4().hex
+    created_at = datetime.now(UTC).isoformat()
+    _save_job(job_id, created_at, "running")
+    _jobs[job_id] = _executor.submit(
+        _run_job, job_id, created_at, url, cookies_file, output_directory, convert_to
+    )
+    return await _wait_for_job(job_id, INLINE_WAIT_SECONDS)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Get download result",
+        read_only_hint=True,
+        idempotent_hint=True,
+        open_world_hint=False,
+    )
+)
+async def get_download_result(
+    job_id: Annotated[str, "job_id from a pending download_video response"],
+    wait_seconds: Annotated[int, "Long-poll up to this many seconds (max 20)"] = INLINE_WAIT_SECONDS,
+) -> DownloadResult | DownloadJob:
+    """[media] Poll a download that download_video returned as pending.
+
+    Returns the DownloadResult once finished, otherwise the same pending handle;
+    poll again. A failed download raises a tool error. Results survive a server
+    restart until the retention window expires; a download cut off by a restart
+    raises a tool error asking to start it again.
+    """
+    if job_id in _jobs:
+        return await _wait_for_job(job_id, wait_seconds)
+    record = _load_job(job_id)
+    if record is None:
+        raise ToolError(f"Unknown job_id {job_id!r} (never dispatched, or expired after the retention window)")
+    if record.get("status") == "success":
+        return DownloadResult(**record["result"])
+    if record.get("status") == "error":
+        raise ToolError(record.get("error") or "Download failed")
+    # Still "running" on disk but not in this process: the server restarted mid-download.
+    raise ToolError(INTERRUPTED_MESSAGE)
+
+
+def _run_download(
+    url: str,
+    cookies_file: str | None = None,
+    output_directory: str | None = None,
+    convert_to: str | None = None,
+) -> DownloadResult | ErrorResult:
+    """Blocking download; runs on the worker thread."""
+    env_cookies: str | None = None
     try:
-        print(f"[download_video] Request received")
+        print("[download_video] Request received")
         print(f"[download_video] URL: {url}")
-        _emit(ctx, f"download_video: validating {url}")
-        _emit_progress(ctx, 0, 100, "validating")
 
         try:
             _validate_url(url)
         except ValueError as e:
             return ErrorResult(error=str(e), url=url)
+        url = _vimeo_player_url(url)
 
         # Clean up cookies_file value
         if cookies_file in ("[null]", "null", ""):
             cookies_file = None
 
-        if cookies_file:
+        # Precedence: the server-wide YTDLP_COOKIES_FILE wins over the cookies_file argument.
+        env_cookies = _env_cookies_copy()
+        if env_cookies:
+            print("[download_video] using cookies from YTDLP_COOKIES_FILE")
+            cookies_file = env_cookies
+        elif cookies_file:
             print("[download_video] cookies_file provided")
             try:
                 cookies_file = str(_validate_cookies_path(cookies_file))
             except ValueError as e:
                 return ErrorResult(error=str(e), url=url)
 
-        # Determine output directory (parameter takes precedence over env var)
-        output_dir = output_directory if output_directory else OUTPUT_DIR
-        output_dir_path = Path(output_dir)
+        # output_directory is confined to OUTPUT_DIR (an absolute path joins as itself).
+        base = Path(OUTPUT_DIR).resolve()
+        output_dir_path = (base / output_directory).resolve() if output_directory else base
+        if not output_dir_path.is_relative_to(base):
+            return ErrorResult(error="output_directory escapes the server output directory", url=url)
+        output_dir = str(output_dir_path)
 
         # Ensure output directory exists
         output_dir_path.mkdir(parents=True, exist_ok=True)
@@ -540,15 +694,14 @@ def download_video(
 
         metadata_command.append(url)
 
-        _emit(ctx, "extracting metadata")
-        _emit_progress(ctx, 10, 100, "extracting metadata")
         try:
             # Extract metadata
             metadata_result = subprocess.run(
                 metadata_command,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=settings.download_timeout_seconds,
             )
             # Parse JSON metadata
             metadata = json.loads(metadata_result.stdout)
@@ -557,7 +710,6 @@ def download_video(
             # Return a clear error message instead of continuing
             error_msg = parse_ytdlp_error(e.stderr, url)
             print(f"[download_video] metadata extraction failed: {error_msg}")
-            _emit(ctx, f"metadata extraction failed: {error_msg}")
             return ErrorResult(error=error_msg, url=url)
         except json.JSONDecodeError as e:
             # If we can't parse metadata JSON, log warning but continue with download
@@ -585,7 +737,10 @@ def download_video(
         # the new file that way.
         command = [
             "yt-dlp",
-            "--format", "best[ext=mp4]",
+            # Single-file mp4 first (unchanged pick for YouTube); sites that only
+            # serve split streams (Vimeo HLS) fall back to video+audio merged to mp4.
+            "--format", "best[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
+            "--merge-output-format", "mp4",
             "--output", output_template,
             "--no-playlist",
             "--print", "after_move:filepath",
@@ -608,19 +763,18 @@ def download_video(
 
         existing = {p.name for p in output_path.iterdir() if p.is_file()}
 
-        print(f"[download_video] Starting download")
-        _emit(ctx, f"downloading {metadata.get('title') if metadata else url}")
-        _emit_progress(ctx, 30, 100, "downloading")
+        print("[download_video] Starting download")
         # Run yt-dlp to download
         result = subprocess.run(
             command,
             capture_output=True,
             text=True,
             check=True,
+            timeout=settings.download_timeout_seconds,
         )
 
         video_extensions = {".mp4", ".webm", ".avi", ".mov", ".mkv", ".flv", ".m4v"}
-        downloaded: Optional[Path] = None
+        downloaded: Path | None = None
 
         # Preferred: trust the path yt-dlp printed via ``--print after_move:filepath``.
         # The flag prints exactly one line per processed video — the final path
@@ -656,11 +810,10 @@ def download_video(
             )
 
         print(f"[download_video] Download complete: {downloaded.name}")
-        _emit(ctx, f"download complete: {downloaded.name}")
         most_recent = downloaded
 
         # Curated metadata (kept identical to the historical dict shape).
-        meta_model: Optional[VideoMetadata] = None
+        meta_model: VideoMetadata | None = None
         if metadata:
             meta_model = VideoMetadata(
                 id=metadata.get("id"),
@@ -681,12 +834,9 @@ def download_video(
 
         # Optional one-call transcode ("download this as webm").
         if convert_to and most_recent.suffix.lower().lstrip(".") != convert_to:
-            _emit(ctx, f"converting to {convert_to}")
-            _emit_progress(ctx, 80, 100, f"converting to {convert_to}")
             conv = _convert_file(most_recent.name, convert_to)
             if isinstance(conv, ErrorResult):
                 return conv
-            _emit_progress(ctx, 100, 100, "done")
             return DownloadResult(
                 filename=conv.filename,
                 path=conv.path,
@@ -694,7 +844,6 @@ def download_video(
                 converted_to=convert_to,
             )
 
-        _emit_progress(ctx, 100, 100, "done")
         return DownloadResult(
             filename=most_recent.name,
             path=str(most_recent),
@@ -702,15 +851,20 @@ def download_video(
             converted_to=convert_to if convert_to else None,
         )
 
+    except subprocess.TimeoutExpired:
+        return ErrorResult(
+            error=f"yt-dlp timed out after {settings.download_timeout_seconds}s", url=url
+        )
     except subprocess.CalledProcessError as e:
         error_msg = parse_ytdlp_error(e.stderr, url if 'url' in locals() else "unknown URL")
         print(f"[download_video] Download failed: {error_msg}")
-        _emit(ctx, f"download failed: {error_msg}")
         return ErrorResult(error=error_msg, url=url if 'url' in locals() else None)
     except Exception as e:
         print(f"[download_video] Unexpected error: {e}")
-        _emit(ctx, f"unexpected error: {e}")
         return ErrorResult(error=str(e))
+    finally:
+        if env_cookies:
+            Path(env_cookies).unlink(missing_ok=True)
 
 
 ALLOWED_FORMATS = ("mp4", "webm", "avi", "mov", "mkv")
@@ -726,7 +880,6 @@ CODEC_MAP = {
 def _convert_file(
     video_filename: str,
     target_format: str,
-    ctx: Optional["Context"] = None,
 ):
     """Transcode a file already in OUTPUT_DIR. Returns ConvertResult | ErrorResult.
 
@@ -764,10 +917,8 @@ def _convert_file(
             str(output_path)
         ]
 
-        _emit(ctx, f"transcoding {safe_filename} -> {target_format}")
         # Run FFmpeg with timeout to prevent indefinite blocking
         subprocess.run(command, check=True, capture_output=True, timeout=600)
-        _emit(ctx, f"transcode complete: {output_filename}")
 
         return ConvertResult(
             filename=output_filename,
@@ -786,17 +937,16 @@ def _convert_file(
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Convert video format (FFmpeg)",
-        readOnlyHint=False,      # writes a new transcoded file
-        destructiveHint=False,   # creates a sibling file; leaves the source intact
-        idempotentHint=True,     # re-running overwrites to the same output (-y)
-        openWorldHint=False,     # local FFmpeg only, no network
+        read_only_hint=False,      # writes a new transcoded file
+        destructive_hint=False,   # creates a sibling file; leaves the source intact
+        idempotent_hint=True,     # re-running overwrites to the same output (-y)
+        open_world_hint=False,     # local FFmpeg only, no network
     )
 )
 def convert_video(
     video_filename: Annotated[str, "Name of the video file in the output directory (filename only, no path)"],
     target_format: Literal["mp4", "webm", "avi", "mov", "mkv"],
-    ctx: Context | None = None,
-) -> ConvertResult | ErrorResult:
+) -> ConvertResult:
     """[media] Convert a video file to a different format using FFmpeg.
 
     Args:
@@ -804,23 +954,23 @@ def convert_video(
         target_format: Target format — mp4, webm, avi, mov, or mkv
 
     Returns:
-        ConvertResult on success (status/filename/path); ErrorResult on failure.
+        ConvertResult (status/filename/path). Failures raise a tool error.
     """
-    return _convert_file(video_filename, target_format, ctx=ctx)
+    return _raise_on_error(_convert_file(video_filename, target_format))
 
 
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Clean up expired downloads",
-        readOnlyHint=False,
-        destructiveHint=True,    # permanently deletes files
-        idempotentHint=False,    # what's deleted depends on age at call time
-        openWorldHint=False,
+        read_only_hint=False,
+        destructive_hint=True,    # permanently deletes files
+        idempotent_hint=False,    # what's deleted depends on age at call time
+        open_world_hint=False,
     )
 )
 def cleanup_files(
-    retention_days: Annotated[Optional[int], "Retention period in days (minimum 1). Defaults to CLEANUP_RETENTION_DAYS env var."] = None,
-) -> CleanupResult | ErrorResult:
+    retention_days: Annotated[int | None, "Retention period in days (minimum 1). Defaults to CLEANUP_RETENTION_DAYS env var."] = None,
+) -> CleanupResult:
     """[media] Manually trigger cleanup of old video files older than the retention period.
 
     Call only if the user explicitly requests file cleanup — retention is managed automatically.
@@ -829,21 +979,19 @@ def cleanup_files(
         retention_days: Retention period in days (minimum 1, default from CLEANUP_RETENTION_DAYS env)
 
     Returns:
-        CleanupResult on success (status/files_deleted/retention_days); ErrorResult on failure.
+        CleanupResult (status/files_deleted/retention_days). Failures raise a tool error.
     """
+    # Enforce minimum retention to prevent accidental deletion of all files
+    if retention_days is not None and retention_days < 1:
+        raise ToolError("retention_days must be at least 1 to prevent accidental deletion of all files")
     try:
-        # Enforce minimum retention to prevent accidental deletion of all files
-        if retention_days is not None and retention_days < 1:
-            return ErrorResult(
-                error="retention_days must be at least 1 to prevent accidental deletion of all files"
-            )
         deleted_count = cleanup_old_files(retention_days)
-        return CleanupResult(
-            files_deleted=deleted_count,
-            retention_days=retention_days or CLEANUP_RETENTION_DAYS,
-        )
     except Exception as e:
-        return ErrorResult(error=str(e))
+        raise ToolError(str(e)) from e
+    return CleanupResult(
+        files_deleted=deleted_count,
+        retention_days=retention_days or CLEANUP_RETENTION_DAYS,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -884,12 +1032,11 @@ def _resource_retention() -> str:
     return json.dumps(
         {
             "retention_days": CLEANUP_RETENTION_DAYS,
-            "swept_extensions": sorted(
-                {".mp4", ".webm", ".avi", ".mov", ".mkv", ".flv", ".m4v"}
-            ),
-            "sweep_interval": "hourly (background thread)",
+            "swept_extensions": sorted(DOWNLOAD_EXTENSIONS),
+            "swept_job_records": ".jobs/ (download job results)",
+            "sweep_interval": "at startup, then hourly (background thread)",
             "manual_override": "cleanup_files(retention_days=...) — minimum 1 day",
-            "basis": "file ctime older than now - retention_days is deleted",
+            "basis": "file ctime older than now - retention_days is deleted (whole output directory, subfolders included)",
         },
         indent=2,
     )
@@ -982,22 +1129,23 @@ def authenticated_download_prompt(
     return (
         f"The video at {url} likely requires sign-in (private, age-restricted, or "
         "members-only).\n\n"
-        f"1. Ensure a Netscape-format cookies export named '{cookies_file}' exists in "
+        f"0. If the server has its own cookies file (YTDLP_COOKIES_FILE), it is used "
+        f"automatically: call download_video(url='{url}') and skip steps 1-2.\n"
+        f"1. Otherwise ensure a Netscape-format cookies export named '{cookies_file}' exists in "
         "the server's output directory (it must be a plain filename — no path "
         "separators or .. — for the traversal guard to accept it).\n"
         f"2. Call download_video(url='{url}', cookies_file='{cookies_file}').\n"
-        "3. If it still fails, read the ErrorResult.error message — it classifies the "
+        "3. If it still fails, read the tool error message — it classifies the "
         "cause (private / age-restricted / geoblocked / auth-required) with the next "
         "step. Refresh the cookies export if authentication is rejected."
     )
 
 
-from datetime import datetime, timezone as _tz  # noqa: E402
 from starlette.requests import Request as _SReq  # noqa: E402
 from starlette.responses import FileResponse as _FResp  # noqa: E402
 from starlette.responses import JSONResponse as _SResp  # noqa: E402
 
-_start_time = datetime.now(_tz.utc)
+_start_time = datetime.now(UTC)
 
 
 def _resolve_version() -> str:
@@ -1032,7 +1180,7 @@ async def _health(request: _SReq) -> _SResp:
         "service": "mcp-ytdlp",
         "version": _version,
         "upstream_reachable": True,
-        "uptime_seconds": int((datetime.now(_tz.utc) - _start_time).total_seconds()),
+        "uptime_seconds": int((datetime.now(UTC) - _start_time).total_seconds()),
     })
 
 
@@ -1050,7 +1198,7 @@ async def _get_file(request: _SReq):
     sharing the /data volume. The filename comes from the tool response, so
     clients must URL-encode it (yt-dlp replaces `?` with fullwidth `？` and
     other URL chars may appear in the `id` portion).
-    """
+    """  # noqa: RUF002 - the fullwidth question mark is the point of the sentence
     auth_header = request.headers.get("authorization", "")
     token = ""
     if auth_header.lower().startswith("bearer "):
@@ -1076,13 +1224,12 @@ def main():
     if settings.transport == "stdio":
         mcp.run(transport="stdio")
         return
-    # fastmcp >=3.4.3 rejects non-localhost Host with 421 unless allowed_hosts set (edge CF-Access/Tailscale gated).
+    # stateless_http: stateful HTTP leaks sessions (fastmcp #5210).
     mcp.run(
         transport="streamable-http",
         host=settings.host,
         port=settings.port,
         stateless_http=True,
-        allowed_hosts=["*"],
     )
 
 

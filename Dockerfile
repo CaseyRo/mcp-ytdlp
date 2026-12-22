@@ -1,16 +1,19 @@
 FROM python:3.12-slim-bookworm
 
-# Install system dependencies: ffmpeg for media processing
+# System deps: ffmpeg for media processing; ca-certificates for httpx2 (OS trust store)
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
+    apt-get install -y --no-install-recommends ffmpeg ca-certificates && \
     rm -rf /var/lib/apt/lists/*
+
+# Deno runs yt-dlp-ejs: without a JS runtime YouTube serves only storyboard images.
+COPY --from=denoland/deno:bin-2.5.6 /deno /usr/local/bin/deno
 
 WORKDIR /app
 
 # Copy project files and install (includes yt-dlp Python library)
 COPY pyproject.toml uv.lock README.md ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir uv && \
+RUN pip install --no-cache-dir uv==0.13.5 && \
     uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.txt && \
     pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt && \
     pip install --no-cache-dir --no-deps . && \

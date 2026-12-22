@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     output_directory: str = "/data"
     cleanup_retention_days: int = 7
     video_filename_format: str | None = None
+    # Hard cap per yt-dlp subprocess (metadata and download each).
+    download_timeout_seconds: int = 1800
+    # Server-wide cookies (Netscape format), kept outside the backed-up output dir.
+    # Used for every download when the file exists; empty string disables it.
+    ytdlp_cookies_file: str = "/run/secrets/yt-cookies.txt"
 
     # Server transport
     transport: Literal["stdio", "http"] = "http"
@@ -32,7 +37,7 @@ class Settings(BaseSettings):
         return v
 
     @model_validator(mode="after")
-    def require_api_key_for_http(self) -> "Settings":
+    def require_api_key_for_http(self) -> Settings:
         if self.transport == "http" and not self.mcp_api_key.get_secret_value():
             raise ValueError(
                 "MCP_API_KEY is required when TRANSPORT=http. "
