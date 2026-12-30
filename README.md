@@ -47,13 +47,14 @@ All settings are environment variables.
 | `CLEANUP_RETENTION_DAYS` | `7` | Downloads and job records older than this many days are deleted at startup and by the hourly sweep (minimum 1) |
 | `YTDLP_COOKIES_FILE` | `/run/secrets/yt-cookies.txt` | Netscape-format cookies used for every download when the file exists and is readable. Empty disables it. See [Cookies](#cookies) |
 | `VIDEO_FILENAME_FORMAT` | `%(extractor_key)s-%(id).60s.%(ext)s` | yt-dlp output template, for example `%(title).100s.%(ext)s` |
+| `FILES_BASE_URL` | empty | Address clients reach this server at, for example `http://10.0.0.5:8718` (the compose file sets it to the published port). Results then carry a `fetch_url`; empty means no link |
 | `DOWNLOAD_TIMEOUT_SECONDS` | `1800` | Hard cap per yt-dlp subprocess |
 
 The default filename template caps the id at 60 characters so that long signed CDN URLs do not exceed filesystem name limits.
 
 ## Authentication
 
-Over HTTP every MCP request, and every `GET /files/{filename}` request, must carry `Authorization: Bearer <MCP_API_KEY>`. The token is compared in constant time. Put the server behind your own gateway or reverse proxy if you need anything beyond a shared key.
+Over HTTP every MCP request, and every `GET /files/{filename}` request, must carry `Authorization: Bearer <MCP_API_KEY>`. The one exception is a `fetch_url` from a tool result: its token opens that one file for an hour. The token is compared in constant time. Put the server behind your own gateway or reverse proxy if you need anything beyond a shared key.
 
 Example client entry:
 
@@ -96,7 +97,7 @@ A failed download raises a tool error at whichever call observes it. Each job is
 
 `cookies_file` is a plain filename of a cookies file placed in the output directory; a server-wide cookies file takes precedence over it (see [Cookies](#cookies)). `output_directory` is a subdirectory of the output directory; paths that resolve outside it are rejected. The success result includes video metadata (title, uploader, duration, thumbnails, counts) and, when `convert_to` was set, `converted_to`.
 
-To fetch the file bytes without sharing the volume, request `GET /files/{filename}` with the bearer token, URL-encoding the filename from the tool result.
+To fetch the file bytes without sharing the volume, open the result's `fetch_url` (set `FILES_BASE_URL`): it needs no key and works for one hour; call the tool again for a new one. Files in an `output_directory` subfolder get no link. Or request `GET /files/{filename}` with the bearer token, URL-encoding the filename from the tool result.
 
 ### Retention
 

@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +20,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -118,8 +120,10 @@ File lifecycle:
      to download and transcode in a single call. If it takes longer than 20 s it
      returns {job_id, status: "pending"}; call get_download_result(job_id) until
      it finishes.
-  2. Fetch the bytes over HTTP at GET /files/{filename} using the same bearer
-     token (URL-encode the filename — yt-dlp emits unicode chars in some ids).
+  2. Fetch the bytes over HTTP at the result's `fetch_url`: it needs no key and
+     works for one hour, on the network the server is on. Without one, use
+     GET /files/{filename} with the bearer token (URL-encode the filename —
+     yt-dlp emits unicode chars in some ids).
   3. convert_video(filename, target_format) re-encodes a file already in the
      output directory to mp4/webm/avi/mov/mkv.
   4. Files and job records auto-expire after the retention window (default 7
@@ -204,6 +208,10 @@ class DownloadResult(_DictCompatModel):
     )
     converted_to: str | None = Field(
         default=None, description="Target format if the file was transcoded in the same call"
+    )
+    fetch_url: str | None = Field(
+        default=None,
+        description="Link to the file's bytes: no key needed, valid for one hour. Call the tool again for a new one.",
     )
 
 
@@ -583,6 +591,25 @@ def _raise_on_error(result):
     return result
 
 
+# Links to one file each, for callers that do not hold the key. In memory only: after a
+# restart, calling the tool again gives a new link.
+FETCH_URL_SECONDS = 3600
+_fetch_tokens: dict[str, tuple[str, float]] = {}  # token -> (filename, expires_at)
+
+
+def _with_fetch_url(result: DownloadResult) -> DownloadResult:
+    base = settings.files_base_url.rstrip("/")
+    # /files serves the top of OUTPUT_DIR only, so a file in a subfolder gets no link.
+    if not base or Path(result.path).resolve().parent != Path(OUTPUT_DIR).resolve():
+        return result
+    now = time.time()
+    for expired in [t for t, (_, expires_at) in _fetch_tokens.items() if expires_at <= now]:
+        del _fetch_tokens[expired]
+    token = secrets.token_urlsafe(32)
+    _fetch_tokens[token] = (result.filename, now + FETCH_URL_SECONDS)
+    return result.model_copy(update={"fetch_url": f"{base}/files/{quote(result.filename)}?token={token}"})
+
+
 async def _wait_for_job(job_id: str, wait_seconds: float) -> "DownloadResult | DownloadJob":
     fut = _jobs[job_id]
     # asyncio.wait never cancels what it waits on, so the download outlives this request.
@@ -592,7 +619,7 @@ async def _wait_for_job(job_id: str, wait_seconds: float) -> "DownloadResult | D
     exc = fut.exception()
     if exc:
         raise ToolError(str(exc))
-    return _raise_on_error(fut.result())
+    return _with_fetch_url(_raise_on_error(fut.result()))
 
 
 @mcp.tool(
@@ -670,7 +697,7 @@ async def get_download_result(
     if record is None:
         raise ToolError(f"Unknown job_id {job_id!r} (never dispatched, or expired after the retention window)")
     if record.get("status") == "success":
-        return DownloadResult(**record["result"])
+        return _with_fetch_url(DownloadResult(**record["result"]))
     if record.get("status") == "error":
         raise ToolError(record.get("error") or "Download failed")
     # Still "running" on disk but not in this process: the server restarted mid-download.
@@ -1109,7 +1136,7 @@ def _resource_config() -> str:
             "cleanup_retention_days": CLEANUP_RETENTION_DAYS,
             "video_filename_format": VIDEO_FILENAME_FORMAT,
             "transport": settings.transport,
-            "file_fetch_route": "GET /files/{filename} (bearer auth, URL-encode the name)",
+            "file_fetch_route": "GET /files/{filename} (fetch_url, or bearer auth with the name URL-encoded)",
             "auth_required": bool(_api_key),
         },
         indent=2,
@@ -1140,8 +1167,8 @@ def download_and_convert_prompt(
             f"Download the video at {url} and deliver it as {fmt}.\n\n"
             f"Use a single call: download_video(url='{url}', convert_to='{fmt}'). "
             "That downloads and transcodes in one step and returns the final "
-            "filename plus metadata. Then the bytes are available at "
-            "GET /files/{filename} using the server bearer token (URL-encode the "
+            "filename plus metadata. Then the bytes are available at its `fetch_url`, "
+            "or at GET /files/{filename} using the server bearer token (URL-encode the "
             "filename). Do not call cleanup_files unless the user asks to free space."
         )
     return (
@@ -1150,8 +1177,8 @@ def download_and_convert_prompt(
         "`metadata` (title, uploader, duration).\n"
         "2. If the user later wants a different container, call "
         "convert_video(video_filename=<filename>, target_format=<mp4|webm|avi|mov|mkv>).\n"
-        "3. Fetch bytes at GET /files/{filename} with the bearer token (URL-encode "
-        "the filename). Leave retention to the automatic sweep."
+        "3. Fetch bytes at the result's `fetch_url`, or at GET /files/{filename} with the "
+        "bearer token (URL-encode the filename). Leave retention to the automatic sweep."
     )
 
 
@@ -1235,7 +1262,8 @@ async def _healthz(request: _SReq) -> _SResp:
 async def _get_file(request: _SReq):
     """Serve a downloaded file by plain filename.
 
-    Authenticated with the same bearer token as the MCP protocol. Exists so
+    Authenticated with the same bearer token as the MCP protocol, or with the
+    one-hour token of a `fetch_url`, which opens that one file. Exists so
     callers (e.g. Bork) can pull the mp4 bytes after `download_video` without
     sharing the /data volume. The filename comes from the tool response, so
     clients must URL-encode it (yt-dlp replaces `?` with fullwidth `？` and
@@ -1245,10 +1273,13 @@ async def _get_file(request: _SReq):
     token = ""
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
-    if not _api_key or not hmac.compare_digest(token, _api_key):
+    name = request.path_params.get("name", "")
+    linked, expires_at = _fetch_tokens.get(request.query_params.get("token", ""), (None, 0.0))
+    if (linked != name or expires_at <= time.time()) and (
+        not _api_key or not hmac.compare_digest(token, _api_key)
+    ):
         return _SResp({"error": "unauthorized"}, status_code=401)
 
-    name = request.path_params.get("name", "")
     safe_name = Path(name).name
     if safe_name != name or ".." in name or "/" in name or "\\" in name:
         return _SResp({"error": "invalid filename"}, status_code=400)
