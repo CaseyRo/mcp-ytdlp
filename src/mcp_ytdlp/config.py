@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     # Used for every download when the file exists; empty string disables it.
     ytdlp_cookies_file: str = "/run/secrets/yt-cookies.txt"
 
+    # Where clients reach this server directly, e.g. http://10.0.0.5:8718. Results then carry
+    # a `fetch_url` to the file; empty = no link.
+    files_base_url: str = ""
+
     # Server transport
     transport: Literal["stdio", "http"] = "http"
     host: str = "127.0.0.1"

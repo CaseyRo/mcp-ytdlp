@@ -80,7 +80,7 @@ async def test_job_running_at_restart_is_reported_interrupted(tmp_output_dir, mo
     job_id = "a" * 32
     server._save_job(job_id, "2026-11-16T00:00:00+00:00", "running")
     async with Client(mcp) as client:
-        with pytest.raises(ToolError, match="interrupted by a restart, start the download again"):
+        with pytest.raises(ToolError, match="Interrupted by a restart, start the download or conversion again"):
             await client.call_tool("get_download_result", {"job_id": job_id, "wait_seconds": 0})
 
 

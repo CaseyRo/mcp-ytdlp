@@ -47,13 +47,14 @@ All settings are environment variables.
 | `CLEANUP_RETENTION_DAYS` | `7` | Downloads and job records older than this many days are deleted at startup and by the hourly sweep (minimum 1) |
 | `YTDLP_COOKIES_FILE` | `/run/secrets/yt-cookies.txt` | Netscape-format cookies used for every download when the file exists and is readable. Empty disables it. See [Cookies](#cookies) |
 | `VIDEO_FILENAME_FORMAT` | `%(extractor_key)s-%(id).60s.%(ext)s` | yt-dlp output template, for example `%(title).100s.%(ext)s` |
+| `FILES_BASE_URL` | empty | Address clients reach this server at, for example `http://10.0.0.5:8718` (the compose file sets it to the published port). Results then carry a `fetch_url`; empty means no link |
 | `DOWNLOAD_TIMEOUT_SECONDS` | `1800` | Hard cap per yt-dlp subprocess |
 
 The default filename template caps the id at 60 characters so that long signed CDN URLs do not exceed filesystem name limits.
 
 ## Authentication
 
-Over HTTP every MCP request, and every `GET /files/{filename}` request, must carry `Authorization: Bearer <MCP_API_KEY>`. The token is compared in constant time. Put the server behind your own gateway or reverse proxy if you need anything beyond a shared key.
+Over HTTP every MCP request, and every `GET /files/{filename}` request, must carry `Authorization: Bearer <MCP_API_KEY>`. The one exception is a `fetch_url` from a tool result: its token opens that one file for an hour. The token is compared in constant time. Put the server behind your own gateway or reverse proxy if you need anything beyond a shared key.
 
 Example client entry:
 
@@ -73,8 +74,8 @@ Example client entry:
 | Tool | What it does |
 | --- | --- |
 | `download_video` | Download a URL with yt-dlp, optionally transcoding it in the same call (`convert_to`: mp4, webm, avi, mov, mkv). Starts a job and waits up to 20 s. |
-| `get_download_result` | Long-poll a download that `download_video` returned as pending. Read-only. |
-| `convert_video` | Transcode a file in the output directory with FFmpeg (`video_filename`, `target_format`: mp4, webm, avi, mov, mkv). |
+| `get_download_result` | Long-poll a job that `download_video` or `convert_video` returned as pending. Read-only. |
+| `convert_video` | Transcode a file in the output directory with FFmpeg (`video_filename`, `target_format`: mp4, webm, avi, mov, mkv). Starts a job and waits up to 20 s. |
 | `cleanup_files` | Delete files older than the retention window now (`retention_days`, minimum 1). Marked destructive; the hourly sweep normally handles this. |
 
 ### Downloads: job and poll
@@ -92,11 +93,13 @@ Downloads often take longer than a client or proxy will hold a request open, so 
    ```
 4. Call `get_download_result` with that `job_id` (and optionally `wait_seconds`, max 20). It returns the same pending handle until the download is done, then the success result. Repeat until `status` is `success`.
 
-A failed download raises a tool error at whichever call observes it. Each job is also written to `OUTPUT_DIRECTORY/.jobs/<job_id>.json` (status, result or error, timestamps), so `get_download_result` still answers after a restart or redeploy. A download that was running when the server stopped is reported as a tool error: "Download was interrupted by a restart, start the download again". A `job_id` that was never issued, or whose record has passed the retention window, raises an "Unknown job_id" tool error.
+`convert_video` works the same way, and its job handle goes to `get_download_result` too.
+
+A failed job raises a tool error at whichever call observes it. Each job is also written to `OUTPUT_DIRECTORY/.jobs/<job_id>.json` (status, result or error, timestamps), so `get_download_result` still answers after a restart or redeploy. A job that was running when the server stopped is reported as a tool error: "Interrupted by a restart, start the download or conversion again". A `job_id` that was never issued, or whose record has passed the retention window, raises an "Unknown job_id" tool error.
 
 `cookies_file` is a plain filename of a cookies file placed in the output directory; a server-wide cookies file takes precedence over it (see [Cookies](#cookies)). `output_directory` is a subdirectory of the output directory; paths that resolve outside it are rejected. The success result includes video metadata (title, uploader, duration, thumbnails, counts) and, when `convert_to` was set, `converted_to`.
 
-To fetch the file bytes without sharing the volume, request `GET /files/{filename}` with the bearer token, URL-encoding the filename from the tool result.
+To fetch the file bytes without sharing the volume, open the result's `fetch_url` (set `FILES_BASE_URL`): it needs no key and works for one hour; call the tool again for a new one. Files in an `output_directory` subfolder get no link. Or request `GET /files/{filename}` with the bearer token, URL-encoding the filename from the tool result.
 
 ### Retention
 

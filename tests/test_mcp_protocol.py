@@ -201,6 +201,36 @@ async def test_convert_missing_file_raises(tmp_output_dir, monkeypatch):
             await client.call_tool("convert_video", {"video_filename": "nope.mp4", "target_format": "webm"})
 
 
+async def test_slow_conversion_returns_pending_then_poll_returns_result(tmp_output_dir, monkeypatch):
+    release = threading.Event()
+
+    def fake_run(cmd, *args, **kwargs):
+        assert cmd[0] == "ffmpeg", f"unexpected subprocess: {cmd}"
+        assert release.wait(10)
+        Path(cmd[-1]).write_bytes(b"\x00")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    (Path(tmp_output_dir) / "talk.mp4").write_bytes(b"\x00")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(server, "OUTPUT_DIR", tmp_output_dir)
+    monkeypatch.setattr(server, "INLINE_WAIT_SECONDS", 0.2)
+
+    async with Client(mcp) as client:
+        first = (
+            await client.call_tool("convert_video", {"video_filename": "talk.mp4", "target_format": "webm"})
+        ).structured_content["result"]
+        assert first["status"] == "pending"
+        assert first["poll_with"]["tool"] == "get_download_result"
+
+        release.set()
+        monkeypatch.setattr(server, "INLINE_WAIT_SECONDS", 5)
+        done = await client.call_tool("get_download_result", {"job_id": first["job_id"], "wait_seconds": 5})
+    payload = done.structured_content["result"]
+    assert payload["status"] == "success"
+    assert payload["filename"] == "talk.webm"
+    assert payload["converted_to"] == "webm"
+
+
 async def test_cleanup_rejects_zero_retention():
     async with Client(mcp) as client:
         with pytest.raises(ToolError, match="at least 1"):
