@@ -108,6 +108,10 @@ Set `YTDLP_COOKIES_FILE` (default `/run/secrets/yt-cookies.txt`) to a Netscape-f
 
 The server hands yt-dlp a private temporary copy (mode 0600, deleted after the download), because yt-dlp writes the cookie jar back to the file it is given; the original can therefore sit on a read-only mount. Cookie contents are never logged. Keep the file out of `OUTPUT_DIRECTORY`, which is usually backed up. With the bundled compose file, place it at `/opt/secrets/ytdlp/yt-cookies.txt` on the host, readable by the container user (uid 100).
 
+### Health
+
+`GET /health` (no token needed) answers 200 with `status: healthy` while the server runs. Its `upstream_reachable` is the result of a daily check: `yt-dlp --simulate` on one public YouTube video with the server's cookies, first at startup and hourly after a failure. `false` usually means the YouTube cookies have expired; the `[canary]` log line says why. `null` means the first check has not finished. Alert on `upstream_reachable`: `status` does not change with it.
+
 ### Errors
 
 Every tool raises an MCP tool error (`isError: true`) on failure, with a message that says what went wrong (for example `Video is private: ...`). There is no `{"status": "error"}` payload.
