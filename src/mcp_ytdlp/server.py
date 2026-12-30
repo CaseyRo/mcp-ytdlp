@@ -464,6 +464,48 @@ cleanup_thread = threading.Thread(target=run_cleanup_periodically, daemon=True)
 cleanup_thread.start()
 
 
+# A public YouTube video, checked with the server's cookies: when those expire YouTube asks a
+# datacenter address to sign in, and downloads fail.
+CANARY_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+_upstream_reachable: bool | None = None  # None until the first check has run
+
+
+def check_upstream() -> bool:
+    """Whether yt-dlp gets a YouTube video with the server's cookies. Downloads nothing."""
+    cookies = _env_cookies_copy()
+    try:
+        result = subprocess.run(
+            ["yt-dlp", "--simulate", "--no-playlist", *(["--cookies", cookies] if cookies else []), CANARY_URL],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        if cookies:
+            Path(cookies).unlink(missing_ok=True)
+    if result.returncode != 0:
+        print(f"[canary] {parse_ytdlp_error(result.stderr, CANARY_URL)}")
+        return False
+    # yt-dlp only warns about this one: a public video can still work without the sign-in.
+    if "cookies are no longer valid" in result.stderr:
+        print("[canary] YouTube no longer accepts the cookies: export them again")
+        return False
+    return True
+
+
+def run_canary_periodically():
+    """Background thread: check at startup, then daily. Never lets an error escape."""
+    global _upstream_reachable
+    while True:
+        try:
+            _upstream_reachable = check_upstream()
+        except Exception as e:
+            print(f"[canary] {type(e).__name__}: {e}")
+            _upstream_reachable = False
+        # Hourly after a failure, so /health recovers soon after the cookies are renewed.
+        time.sleep(86400 if _upstream_reachable else 3600)
+
+
 # Long-job pattern (fleet standard, see mcp-bildsprache): the Cloudflare portal
 # severs a request after ~60 s, so a download runs on a worker thread and the
 # tool waits at most INLINE_WAIT_SECONDS before handing back a job handle.
@@ -1179,7 +1221,7 @@ async def _health(request: _SReq) -> _SResp:
         "status": "healthy",
         "service": "mcp-ytdlp",
         "version": _version,
-        "upstream_reachable": True,
+        "upstream_reachable": _upstream_reachable,
         "uptime_seconds": int((datetime.now(UTC) - _start_time).total_seconds()),
     })
 
@@ -1224,6 +1266,7 @@ def main():
     if settings.transport == "stdio":
         mcp.run(transport="stdio")
         return
+    threading.Thread(target=run_canary_periodically, daemon=True).start()
     # stateless_http: stateful HTTP leaks sessions (fastmcp #5210).
     mcp.run(
         transport="streamable-http",
