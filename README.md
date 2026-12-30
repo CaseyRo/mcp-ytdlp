@@ -74,8 +74,8 @@ Example client entry:
 | Tool | What it does |
 | --- | --- |
 | `download_video` | Download a URL with yt-dlp, optionally transcoding it in the same call (`convert_to`: mp4, webm, avi, mov, mkv). Starts a job and waits up to 20 s. |
-| `get_download_result` | Long-poll a download that `download_video` returned as pending. Read-only. |
-| `convert_video` | Transcode a file in the output directory with FFmpeg (`video_filename`, `target_format`: mp4, webm, avi, mov, mkv). |
+| `get_download_result` | Long-poll a job that `download_video` or `convert_video` returned as pending. Read-only. |
+| `convert_video` | Transcode a file in the output directory with FFmpeg (`video_filename`, `target_format`: mp4, webm, avi, mov, mkv). Starts a job and waits up to 20 s. |
 | `cleanup_files` | Delete files older than the retention window now (`retention_days`, minimum 1). Marked destructive; the hourly sweep normally handles this. |
 
 ### Downloads: job and poll
@@ -93,7 +93,9 @@ Downloads often take longer than a client or proxy will hold a request open, so 
    ```
 4. Call `get_download_result` with that `job_id` (and optionally `wait_seconds`, max 20). It returns the same pending handle until the download is done, then the success result. Repeat until `status` is `success`.
 
-A failed download raises a tool error at whichever call observes it. Each job is also written to `OUTPUT_DIRECTORY/.jobs/<job_id>.json` (status, result or error, timestamps), so `get_download_result` still answers after a restart or redeploy. A download that was running when the server stopped is reported as a tool error: "Download was interrupted by a restart, start the download again". A `job_id` that was never issued, or whose record has passed the retention window, raises an "Unknown job_id" tool error.
+`convert_video` works the same way, and its job handle goes to `get_download_result` too.
+
+A failed job raises a tool error at whichever call observes it. Each job is also written to `OUTPUT_DIRECTORY/.jobs/<job_id>.json` (status, result or error, timestamps), so `get_download_result` still answers after a restart or redeploy. A job that was running when the server stopped is reported as a tool error: "Interrupted by a restart, start the download or conversion again". A `job_id` that was never issued, or whose record has passed the retention window, raises an "Unknown job_id" tool error.
 
 `cookies_file` is a plain filename of a cookies file placed in the output directory; a server-wide cookies file takes precedence over it (see [Cookies](#cookies)). `output_directory` is a subdirectory of the output directory; paths that resolve outside it are rejected. The success result includes video metadata (title, uploader, duration, thumbnails, counts) and, when `convert_to` was set, `converted_to`.
 

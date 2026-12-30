@@ -4,6 +4,7 @@ From v0.2.25 on, versions are git tags only; this file and pyproject's version a
 
 ## Unreleased
 
+- `convert_video` runs as a job like `download_video`: it returns a pending handle after 20 s and `get_download_result` polls it. Its result says `converted_to`, no longer `target_format`.
 - Download results carry `fetch_url`: a link to the file that needs no key and works for one hour (set `FILES_BASE_URL`; the compose file does).
 - `/health`: `upstream_reachable` is now the result of a daily YouTube check with the server's cookies (it was always `true`).
 - YouTube downloads work again: Deno and `yt-dlp-ejs` in the image solve YouTube's JS challenge (with a cookies file, nebula-1 got only storyboard images before).

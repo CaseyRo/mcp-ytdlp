@@ -125,7 +125,8 @@ File lifecycle:
      GET /files/{filename} with the bearer token (URL-encode the filename —
      yt-dlp emits unicode chars in some ids).
   3. convert_video(filename, target_format) re-encodes a file already in the
-     output directory to mp4/webm/avi/mov/mkv.
+     output directory to mp4/webm/avi/mov/mkv. It returns a pending job after
+     20 s, just like download_video.
   4. Files and job records auto-expire after the retention window (default 7
      days); a background thread sweeps at startup and hourly. cleanup_files is a
      manual override — only call it when the user explicitly asks to free space.
@@ -198,7 +199,7 @@ class VideoMetadata(_DictCompatModel):
 
 
 class DownloadResult(_DictCompatModel):
-    """Structured result of a successful download_video call."""
+    """Structured result of a successful download_video or convert_video call."""
 
     status: Literal["success"] = "success"
     filename: str = Field(description="Plain filename in the output directory; fetch at /files/{filename}")
@@ -213,15 +214,6 @@ class DownloadResult(_DictCompatModel):
         default=None,
         description="Link to the file's bytes: no key needed, valid for one hour. Call the tool again for a new one.",
     )
-
-
-class ConvertResult(_DictCompatModel):
-    """Structured result of a successful convert_video call."""
-
-    status: Literal["success"] = "success"
-    filename: str = Field(description="Filename of the transcoded output in the output directory")
-    path: str = Field(description="Absolute path of the transcoded file on the server")
-    target_format: str | None = Field(default=None, description="Container the file was converted to")
 
 
 class CleanupResult(_DictCompatModel):
@@ -515,7 +507,7 @@ def run_canary_periodically():
 
 
 # Long-job pattern (fleet standard, see mcp-bildsprache): the Cloudflare portal
-# severs a request after ~60 s, so a download runs on a worker thread and the
+# severs a request after ~60 s, so a download or conversion runs on a worker thread and the
 # tool waits at most INLINE_WAIT_SECONDS before handing back a job handle.
 INLINE_WAIT_SECONDS = 20
 # Futures of jobs started by this process; every job is also persisted to
@@ -524,12 +516,12 @@ INLINE_WAIT_SECONDS = 20
 # Evict finished jobs if this ever holds more than a few hundred entries.
 _jobs: dict[str, Future] = {}
 _JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
-INTERRUPTED_MESSAGE = "Download was interrupted by a restart, start the download again"
+INTERRUPTED_MESSAGE = "Interrupted by a restart, start the download or conversion again"
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="download")
 
 
 class DownloadJob(_DictCompatModel):
-    """Handle for a download still running after the inline wait."""
+    """Handle for a download or conversion still running after the inline wait."""
 
     job_id: str
     status: Literal["pending"] = "pending"
@@ -571,10 +563,10 @@ def _load_job(job_id: str) -> dict[str, Any] | None:
         return None
 
 
-def _run_job(job_id: str, created_at: str, *args: Any) -> "DownloadResult | ErrorResult":
-    """Worker-thread entry: run the download and persist how it ended."""
+def _run_job(job_id: str, created_at: str, work: Any, *args: Any) -> "DownloadResult | ErrorResult":
+    """Worker-thread entry: run the download or conversion and persist how it ended."""
     try:
-        result = _run_download(*args)
+        result = work(*args)
     except Exception as e:
         _save_job(job_id, created_at, "error", error=str(e))
         raise
@@ -622,6 +614,14 @@ async def _wait_for_job(job_id: str, wait_seconds: float) -> "DownloadResult | D
     return _with_fetch_url(_raise_on_error(fut.result()))
 
 
+async def _start_job(work: Any, *args: Any) -> "DownloadResult | DownloadJob":
+    job_id = uuid.uuid4().hex
+    created_at = datetime.now(UTC).isoformat()
+    _save_job(job_id, created_at, "running")
+    _jobs[job_id] = _executor.submit(_run_job, job_id, created_at, work, *args)
+    return await _wait_for_job(job_id, INLINE_WAIT_SECONDS)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Download video (yt-dlp)",
@@ -663,13 +663,7 @@ async def download_video(
         when convert_to was set); DownloadJob while still running. Failures
         raise a tool error.
     """
-    job_id = uuid.uuid4().hex
-    created_at = datetime.now(UTC).isoformat()
-    _save_job(job_id, created_at, "running")
-    _jobs[job_id] = _executor.submit(
-        _run_job, job_id, created_at, url, cookies_file, output_directory, convert_to
-    )
-    return await _wait_for_job(job_id, INLINE_WAIT_SECONDS)
+    return await _start_job(_run_download, url, cookies_file, output_directory, convert_to)
 
 
 @mcp.tool(
@@ -681,14 +675,14 @@ async def download_video(
     )
 )
 async def get_download_result(
-    job_id: Annotated[str, "job_id from a pending download_video response"],
+    job_id: Annotated[str, "job_id from a pending download_video or convert_video response"],
     wait_seconds: Annotated[int, "Long-poll up to this many seconds (max 20)"] = INLINE_WAIT_SECONDS,
 ) -> DownloadResult | DownloadJob:
-    """[media] Poll a download that download_video returned as pending.
+    """[media] Poll a job that download_video or convert_video returned as pending.
 
     Returns the DownloadResult once finished, otherwise the same pending handle;
-    poll again. A failed download raises a tool error. Results survive a server
-    restart until the retention window expires; a download cut off by a restart
+    poll again. A failed job raises a tool error. Results survive a server
+    restart until the retention window expires; a job cut off by a restart
     raises a tool error asking to start it again.
     """
     if job_id in _jobs:
@@ -699,8 +693,8 @@ async def get_download_result(
     if record.get("status") == "success":
         return _with_fetch_url(DownloadResult(**record["result"]))
     if record.get("status") == "error":
-        raise ToolError(record.get("error") or "Download failed")
-    # Still "running" on disk but not in this process: the server restarted mid-download.
+        raise ToolError(record.get("error") or "Job failed")
+    # Still "running" on disk but not in this process: the server restarted mid-job.
     raise ToolError(INTERRUPTED_MESSAGE)
 
 
@@ -904,14 +898,9 @@ def _run_download(
         # Optional one-call transcode ("download this as webm").
         if convert_to and most_recent.suffix.lower().lstrip(".") != convert_to:
             conv = _convert_file(most_recent.name, convert_to)
-            if isinstance(conv, ErrorResult):
-                return conv
-            return DownloadResult(
-                filename=conv.filename,
-                path=conv.path,
-                metadata=meta_model,
-                converted_to=convert_to,
-            )
+            if isinstance(conv, DownloadResult):
+                conv.metadata = meta_model
+            return conv
 
         return DownloadResult(
             filename=most_recent.name,
@@ -949,8 +938,8 @@ CODEC_MAP = {
 def _convert_file(
     video_filename: str,
     target_format: str,
-):
-    """Transcode a file already in OUTPUT_DIR. Returns ConvertResult | ErrorResult.
+) -> DownloadResult | ErrorResult:
+    """Transcode a file already in OUTPUT_DIR. Blocking; runs on the worker thread.
 
     Shared by the ``convert_video`` tool and ``download_video``'s optional
     ``convert_to`` fusion so both paths apply identical traversal-guarding and
@@ -989,10 +978,10 @@ def _convert_file(
         # Run FFmpeg with timeout to prevent indefinite blocking
         subprocess.run(command, check=True, capture_output=True, timeout=600)
 
-        return ConvertResult(
+        return DownloadResult(
             filename=output_filename,
             path=str(output_path),
-            target_format=target_format,
+            converted_to=target_format,
         )
 
     except subprocess.CalledProcessError as e:
@@ -1012,20 +1001,25 @@ def _convert_file(
         open_world_hint=False,     # local FFmpeg only, no network
     )
 )
-def convert_video(
+async def convert_video(
     video_filename: Annotated[str, "Name of the video file in the output directory (filename only, no path)"],
     target_format: Literal["mp4", "webm", "avi", "mov", "mkv"],
-) -> ConvertResult:
+) -> DownloadResult | DownloadJob:
     """[media] Convert a video file to a different format using FFmpeg.
+
+    Waits up to 20 s. If the conversion is still running it returns
+    {job_id, status: "pending", poll_with}; call get_download_result(job_id)
+    until the status is "success".
 
     Args:
         video_filename: Name of the video file to convert (must be in the output directory)
         target_format: Target format — mp4, webm, avi, mov, or mkv
 
     Returns:
-        ConvertResult (status/filename/path). Failures raise a tool error.
+        DownloadResult (status/filename/path/converted_to), or DownloadJob while
+        still running. Failures raise a tool error.
     """
-    return _raise_on_error(_convert_file(video_filename, target_format))
+    return await _start_job(_convert_file, video_filename, target_format)
 
 
 @mcp.tool(
@@ -1102,7 +1096,7 @@ def _resource_retention() -> str:
         {
             "retention_days": CLEANUP_RETENTION_DAYS,
             "swept_extensions": sorted(DOWNLOAD_EXTENSIONS),
-            "swept_job_records": ".jobs/ (download job results)",
+            "swept_job_records": ".jobs/ (download and conversion job results)",
             "sweep_interval": "at startup, then hourly (background thread)",
             "manual_override": "cleanup_files(retention_days=...) — minimum 1 day",
             "basis": "file ctime older than now - retention_days is deleted (whole output directory, subfolders included)",
